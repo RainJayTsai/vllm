@@ -2,10 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
+from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
+from vllm.logger import init_logger
+from vllm.model_executor.models.qwen3_dspine import prepare_dspine_lm_head
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+
+logger = init_logger(__name__)
 
 
 class DSpineSpeculator(DFlash2Speculator):
@@ -17,6 +22,18 @@ class DSpineSpeculator(DFlash2Speculator):
         draft_config = vllm_config.speculative_config.draft_model_config.hf_config
         _maybe_override_dspine_config(draft_config)
         super().__init__(vllm_config, device)
+
+    def load_model(self, target_model: nn.Module) -> None:
+        super().load_model(target_model)
+        # Built at load time so profile_run accounts for the extra copy.
+        prepare_dspine_lm_head(self.model.lm_head)
+        lm_head = self.model.lm_head
+        logger.info(
+            "DSpine lm_head weight %s %s, row copy for transition scoring: %s",
+            tuple(lm_head.weight.shape),
+            lm_head.weight.dtype,
+            hasattr(lm_head, "dspine_rows"),
+        )
 
     def _prepare_candidates(self, model_output, num_reqs):
         hidden_states, final_pre_injection = model_output

@@ -148,6 +148,44 @@ class AdjacentCausalInjection(nn.Module):
         )
 
 
+def prepare_dspine_lm_head(lm_head: ParallelLMHead) -> None:
+    """Give a quantized shared lm_head a row-gatherable copy for transition scoring.
+
+    Unquantized heads are left alone. An FP8 head with one scale per vocab row
+    (compressed-tensors channel strategy) is stored as (hidden, vocab) after
+    loading, so gathering rows by token id would index the hidden dimension.
+    """
+    weight = lm_head.weight
+    if weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
+        return
+    if lm_head.tp_size > 1:
+        raise ValueError("DSpine with a quantized lm_head does not support TP > 1.")
+    vocab = lm_head.num_embeddings_per_partition
+    scale = getattr(lm_head, "weight_scale", None)
+    if (
+        weight.dtype != torch.float8_e4m3fn
+        or weight.dim() != 2
+        or vocab not in weight.shape
+        or scale is None
+        or scale.numel() != vocab
+    ):
+        raise ValueError(
+            "DSpine supports an unquantized lm_head or an FP8 lm_head with one "
+            f"scale per vocab row; got weight {weight.dtype} {tuple(weight.shape)}, "
+            f"weight_scale {None if scale is None else tuple(scale.shape)}."
+        )
+    rows = weight if weight.shape[0] == vocab else weight.t().contiguous()
+    lm_head.dspine_rows = (rows, scale.reshape(-1, 1).float())
+
+
+def _successor_rows(lm_head: ParallelLMHead, ids: torch.Tensor) -> torch.Tensor:
+    rows = getattr(lm_head, "dspine_rows", None)
+    if rows is None:
+        return lm_head.weight[ids].float()
+    weight, scale = rows
+    return weight[ids].float() * scale[ids]
+
+
 def _score_transitions(
     injection: AdjacentCausalInjection,
     norm: nn.Module,
@@ -179,7 +217,7 @@ def _score_transitions(
             shard.added_vocab_start_index,
             shard.added_vocab_end_index,
         )
-    successor_weights = lm_head.weight[local_ids].float()
+    successor_weights = _successor_rows(lm_head, local_ids)
     exact_features = transfer_codebook[predecessor_ids].float() * math.sqrt(
         injection.transfer_dim
     )
